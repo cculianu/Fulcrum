@@ -36,6 +36,7 @@
 struct Options;
 struct PeerInfo;
 class PeerClient;
+class QNetworkAccessManager;
 class SrvMgr;
 class Storage;
 
@@ -57,7 +58,20 @@ public:
                             kFailureRetryTime = 10. * 60., ///< the amount of time to wait before retrying failed servers (10 mins)
                             kBadPeerRetryTime = 60. * 60., ///< the amount of time to wait before retrying bad peers (60 mins)
                             kGoodPeerRefreshInterval = 30. * 60., ///< we keep refreshing known-good peers at this interval (30 mins) to make sure they are still good, and to pick up new peers from them
-                            kExpireFailedPeersTime = 24. * 60. * 60; ///< we expire non-seed peers that are in the "bad" or "failed" status after 24 hours. (see PeerInfo::failureTs)
+                            kExpireFailedPeersTime = 24. * 60. * 60, ///< we expire non-seed peers that are in the "bad" or "failed" status after 24 hours. (see PeerInfo::failureTs)
+                            kBlacklistRefreshInterval = 10. * 60.; ///< we re-download the peering blacklist at this interval (10 mins)
+
+    /// The peering blacklist used by default on BTC mainnet (same list and URL as ElectrumX). See config var `peering_blacklist_url`.
+    static constexpr auto kDefaultBlacklistUrl = "https://electrum.org/blacklist.json";
+    static constexpr int kBlacklistTimeoutMS = 30'000, ///< give up downloading the blacklist after this much time
+                         kBlacklistMaxBytes = 1024 * 1024; ///< refuse blacklist downloads larger than this (1 MiB)
+
+    /// Parses a peering blacklist: a JSON array of strings, each a hostname, a "*.domain.tld" wildcard, or an IP address.
+    /// Returns the entries trimmed and lower-cased. Throws on malformed input.
+    static QSet<QString> parseBlacklist(const QByteArray &json) noexcept(false);
+    /// Returns true if a peer matches `blacklist` using the same rules as ElectrumX: the hostname itself, "*." + the last
+    /// two labels of the hostname, or the peer's IP address `addr` (if not null).
+    static bool isBlacklisted(const QSet<QString> &blacklist, const QString &hostName, const QHostAddress &addr);
 
     /// Used by PeerClient instances to compare the remote server's genesis hash to our own.
     QByteArray genesisHash() const { return _genesisHash; }
@@ -131,6 +145,10 @@ private:
     void detectProtocol(const QHostAddress &);
     PeerClient *newClient(const PeerInfo &);
 
+    void fetchBlacklist(); ///< asynchronously downloads blacklistUrl, calls applyBlacklist() on success
+    void applyBlacklist(QSet<QString> &&); ///< sets the new blacklist and drops all known peers that match it
+    bool isBlacklisted(const PeerInfo &) const; ///< checks the peer's hostName and addr against this->blacklist
+
     PeerInfoMap queued, bad, failed;
     /// The subset of peers that passed verification. The updated() signal's argument is populated from this map's values.
     PeerInfoMap good;
@@ -140,6 +158,10 @@ private:
     QHash<QString, PeerClient *> clients;
     QSet<QHostAddress> peerIPAddrs; ///< in case we want to ensure IP-uniqueness of peers and reject dupes with different hostname, same IP (sybil attack defense measure)
     QNetworkProxy proxy;
+
+    QString blacklistUrl; ///< from options or kDefaultBlacklistUrl (BTC mainnet only). Empty means: no peering blacklist.
+    QSet<QString> blacklist; ///< the peering blacklist, refreshed every kBlacklistRefreshInterval. Peers matching it are never connected to nor announced.
+    QNetworkAccessManager *nam = nullptr; ///< created on the first blacklist download, deleted in cleanup()
 };
 
 
