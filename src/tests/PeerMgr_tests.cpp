@@ -61,6 +61,12 @@ TEST_CASE(match) {
     TEST_CHECK(PeerMgr::isBlacklisted(bl, "good.example.net", QHostAddress("2001:0db8:0:0:0:0:0:1")));
     TEST_CHECK(!PeerMgr::isBlacklisted(bl, "good.example.net", QHostAddress("192.0.2.2")));
     TEST_CHECK(!PeerMgr::isBlacklisted(bl, "good.example.net", none));
+    // trailing dots and internationalized names
+    TEST_CHECK(PeerMgr::isBlacklisted(bl, "evil.example.org.", none));
+    TEST_CHECK(PeerMgr::isBlacklisted(bl, "x.bad.example.", none));
+    const auto idn = PeerMgr::parseBlacklist(QByteArray("[\"alimentosnari\u00f1o.com\", \"*.b\u00fccher.example\"]"));
+    TEST_CHECK(PeerMgr::isBlacklisted(idn, "xn--alimentosnario-2nb.com", none));
+    TEST_CHECK(PeerMgr::isBlacklisted(idn, "shop.xn--bcher-kva.example", none));
     // an empty blacklist matches nothing
     TEST_CHECK(!PeerMgr::isBlacklisted({}, "evil.example.org", QHostAddress("192.0.2.1")));
 };

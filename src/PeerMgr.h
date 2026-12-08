@@ -72,6 +72,8 @@ public:
     /// Returns true if a peer matches `blacklist` using the same rules as ElectrumX: the hostname itself, "*." + the last
     /// two labels of the hostname, or the peer's IP address `addr` (if not null).
     static bool isBlacklisted(const QSet<QString> &blacklist, const QString &hostName, const QHostAddress &addr);
+    /// Lower-cases `host` and strips surrounding whitespace and trailing dots, for blacklist matching.
+    static QString normalizeBlacklistHost(const QString &host);
 
     /// Used by PeerClient instances to compare the remote server's genesis hash to our own.
     QByteArray genesisHash() const { return _genesisHash; }

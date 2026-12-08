@@ -774,6 +774,15 @@ bool PeerMgr::isBlacklisted(const PeerInfo &pi) const
 }
 
 /* static */
+QString PeerMgr::normalizeBlacklistHost(const QString &host)
+{
+    QString ret = host.trimmed().toLower();
+    while (ret.endsWith(QChar('.'))) // "evil.example." is the same host as "evil.example"
+        ret.chop(1);
+    return ret;
+}
+
+/* static */
 QSet<QString> PeerMgr::parseBlacklist(const QByteArray &json)
 {
     QSet<QString> ret;
@@ -781,8 +790,14 @@ QSet<QString> PeerMgr::parseBlacklist(const QByteArray &json)
     for (const auto & v : entries) {
         if (!Compat::IsMetaType(v, QMetaType::QString))
             throw Exception("peering blacklist entries must be strings");
-        if (const QString entry = v.toString().trimmed().toLower(); !entry.isEmpty())
-            ret.insert(entry);
+        const QString entry = normalizeBlacklistHost(v.toString());
+        if (entry.isEmpty())
+            continue;
+        ret.insert(entry);
+        // peers announce internationalized hostnames in their ASCII (punycode) form, so also keep that form
+        const bool wild = entry.startsWith(QStringLiteral("*."));
+        if (const QString ace = QString::fromLatin1(QUrl::toAce(wild ? entry.mid(2) : entry)); !ace.isEmpty())
+            ret.insert(wild ? QStringLiteral("*.") + ace : ace);
     }
     return ret;
 }
@@ -792,7 +807,7 @@ bool PeerMgr::isBlacklisted(const QSet<QString> &blacklist, const QString &hostN
 {
     if (blacklist.isEmpty())
         return false;
-    const QString hostName = hostNameIn.trimmed().toLower();
+    const QString hostName = normalizeBlacklistHost(hostNameIn);
     if (blacklist.contains(hostName))
         return true;
     // "*." + the last two labels of the hostname, e.g. "*.example.com" for "electrum.example.com" (same as ElectrumX)
