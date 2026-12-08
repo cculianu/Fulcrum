@@ -109,6 +109,9 @@ public:
 
     bool peerDiscovery = true, peerAnnounceSelf = true; ///< comes from config setting: 'peering' and 'announce'
     bool peeringEnforceUniqueIPs = true; ///< comes from config 'peering_enforce_unique_ip'
+    /// comes from config 'peering_blacklist_url'. If !has_value, PeerMgr uses PeerMgr::kDefaultBlacklistUrl on BTC
+    /// mainnet and no blacklist otherwise. If set to an empty string, the peering blacklist is disabled.
+    std::optional<QString> peeringBlacklistUrl;
 
     std::optional<QString> hostName; ///< corresponds to hostname in server config
     std::optional<QString> torHostName; ///< corresponds to tor_hostname in server config. Must end in .onion. If unset, will not announce ourselves as .onion.

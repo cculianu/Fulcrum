@@ -19,6 +19,7 @@
 #include "PeerMgr.h"
 
 #include "Compat.h"
+#include "Json/Json.h"
 #include "Options.h"
 #include "Servers.h"
 #include "SrvMgr.h"
@@ -27,10 +28,14 @@
 
 #include <QHostInfo>
 #include <QMultiMap>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QSet>
 #include <QSslConfiguration>
 #include <QSslSocket>
 #include <QTcpSocket>
+#include <QUrl>
 #include <QVector>
 
 #include <algorithm>
@@ -105,6 +110,14 @@ void PeerMgr::startup()
         parseServersDotJson(pathPrefix + "servers_chipnet.json"); // BCH only -- will implicitly throw if somehow the coin is BTC (should never happen)
     else
         parseServersDotJson(pathPrefix + "servers.json");
+
+    // the peering blacklist: as with ElectrumX, it is on by default for BTC mainnet only
+    if (options->peeringBlacklistUrl.has_value())
+        blacklistUrl = *options->peeringBlacklistUrl;
+    else if (coin == BTC::Coin::BTC && BTC::NetFromName(chain) == BTC::Net::MainNet)
+        blacklistUrl = kDefaultBlacklistUrl;
+    if (!blacklistUrl.isEmpty())
+        Log() << objectName() << ": using peering blacklist from " << blacklistUrl;
 
     // next, scan all the interfaces configured to determine if we have ipv4 or ipv6 or both
     // this allows us to decide what kinds of addresses to connect to later
@@ -204,6 +217,8 @@ void PeerMgr::cleanup()
     }
     if (auto num = clientList.size(); num)
         Debug() << objectName() << " deleted " << num << Util::Pluralize(" active client", num);
+    delete nam; // also deletes any in-flight blacklist download
+    nam = nullptr;
 }
 
 void PeerMgr::on_rpcAddPeer(const PeerInfoList &infos, const QHostAddress &source)
@@ -218,7 +233,11 @@ void PeerMgr::on_rpcAddPeer(const PeerInfoList &infos, const QHostAddress &sourc
         // refresh its features, then exit loop early. Also we need a way to keep track of "recently verified bad" as a
         // DoS defense here? Hmm...
         // NB: assumption here is pi.hostName is already trimmed and toLower()
-        if (queued.contains(pi.hostName) || clients.contains(pi.hostName) || (good.contains(pi.hostName) && !pi.isGoodServerNeedingRefresh())) {
+        if (isBlacklisted(blacklist, pi.hostName, QHostAddress())) {
+            // don't bother with a DNS lookup for a hostname we would never connect to
+            if constexpr (debugPrint) DebugM("add_peer: ", pi.hostName, " is on the peering blacklist, ignoring");
+            continue;
+        } else if (queued.contains(pi.hostName) || clients.contains(pi.hostName) || (good.contains(pi.hostName) && !pi.isGoodServerNeedingRefresh())) {
             // already added... no need to do DNS lookup or any further processing
             if constexpr (debugPrint) DebugM("add_peer: ", pi.hostName, " already queued or in process");
             continue;
@@ -347,6 +366,15 @@ void PeerMgr::on_allServersStarted()
         }
     }
 
+    // download the peering blacklist (if enabled) now, and again every kBlacklistRefreshInterval seconds (10 mins)
+    if (!blacklistUrl.isEmpty()) {
+        fetchBlacklist();
+        callOnTimerSoon(int(kBlacklistRefreshInterval*1e3), "blacklistRefresh", [this]{
+            fetchBlacklist();
+            return true;
+        });
+    }
+
     // start out with the seedPeers
     queued = seedPeers;
 
@@ -441,7 +469,11 @@ void PeerMgr::updateSoon()
 {
     callOnTimerSoonNoRepeat(int(kProcessSoonInterval * 1e3), __func__, [this]{
         // the below happens in a rate-limited fashion after a small delay (currently 1 sec)
-        const PeerInfoList goodPeers = good.values();
+        PeerInfoList goodPeers;
+        goodPeers.reserve(good.size());
+        for (const auto & pi : std::as_const(good))
+            if (!isBlacklisted(pi)) // never announce a blacklisted peer in server.peers.subscribe
+                goodPeers.push_back(pi);
         if constexpr (debugPrint) {
             DebugM("emitting updated() signal for peers: ", good.keys().join(", "));
         }
@@ -483,6 +515,10 @@ void PeerMgr::process()
         DebugM("peer IP address ", pi.addr.toString(), " is banned, ignoring peer");
     } else if (srvmgr->isPeerHostNameBanned(pi.hostName)) {
         DebugM("peer hostname ", pi.hostName, " is banned, ignoring peer");
+    } else if (isBlacklisted(pi)) {
+        DebugM("peer ", pi.hostName, " (", pi.addr.toString(), ") is on the peering blacklist, ignoring peer");
+        if (good.remove(pi.hostName)) // a good peer being refreshed may have moved to a blacklisted IP address
+            updateSoon();
     } else if (!isTor && options->peeringEnforceUniqueIPs && peerIPAddrs.contains(pi.addr)) {
         if constexpr (debugPrint)
             DebugM(pi.hostName, " (", pi.addr.toString(), ") already in peer set, skipping ...");
@@ -669,6 +705,119 @@ void PeerMgr::on_kickBySuffix(const QString &suffix)
         Log() << "Removed " << uniqs << Util::Pluralize(" entry", uniqs) << " matching *" << suffix;
 }
 
+void PeerMgr::fetchBlacklist()
+{
+    if (blacklistUrl.isEmpty())
+        return;
+    if (!nam)
+        nam = new QNetworkAccessManager(this);
+    QNetworkRequest req{QUrl(blacklistUrl)};
+    // https://electrum.org/blacklist.json redirects to GitHub; Qt 5 does not follow redirects unless asked to
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setTransferTimeout(kBlacklistTimeoutMS);
+    QNetworkReply *reply = nam->get(req);
+    connect(reply, &QNetworkReply::downloadProgress, this, [reply](qint64 received, qint64) {
+        if (received > kBlacklistMaxBytes) {
+            reply->setProperty("tooLarge", true);
+            reply->abort(); // will emit finished()
+        }
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        reply->deleteLater();
+        try {
+            if (reply->property("tooLarge").toBool())
+                throw Exception(QString("response exceeds %1 bytes").arg(kBlacklistMaxBytes));
+            if (reply->error() != QNetworkReply::NoError)
+                throw Exception(reply->errorString());
+            applyBlacklist(parseBlacklist(reply->readAll()));
+        } catch (const std::exception &e) {
+            // keep using the previous blacklist (if any) and try again at the next refresh
+            Warning() << "Could not retrieve peering blacklist from " << blacklistUrl << ": " << e.what();
+        }
+    });
+}
+
+void PeerMgr::applyBlacklist(QSet<QString> &&newBlacklist)
+{
+    if (newBlacklist == blacklist) {
+        DebugM("Peering blacklist unchanged (", blacklist.size(), Util::Pluralize(" entry", blacklist.size()), ")");
+        return;
+    }
+    blacklist = std::move(newBlacklist);
+    Log() << "Peering blacklist from " << blacklistUrl << " has " << blacklist.size() << Util::Pluralize(" entry", blacklist.size());
+    // drop all the peers we know about that are now blacklisted (seedPeers are left alone; process() skips them)
+    QSet<QString> hostnames;
+    for (PeerInfoMap *m : {&queued, &bad, &failed, &good} ) {
+        for (auto it = m->begin(); it != m->end() ; /**/) {
+            if (isBlacklisted(*it)) {
+                hostnames.insert(it->hostName);
+                it = m->erase(it);
+            } else
+                ++it;
+        }
+    }
+    for (PeerClient *c : std::as_const(clients)) {
+        if (isBlacklisted(c->info) || isBlacklisted(blacklist, c->info.hostName, c->peerAddress())) {
+            hostnames.insert(c->info.hostName);
+            c->wasKicked = true;
+            c->deleteLater(); // this will call us back to remove it from the hashmap, etc
+        }
+    }
+    if (const auto uniqs = hostnames.size(); uniqs)
+        Log() << "Removed " << uniqs << Util::Pluralize(" peer", uniqs) << " matching the peering blacklist";
+    updateSoon();
+}
+
+bool PeerMgr::isBlacklisted(const PeerInfo &pi) const
+{
+    return isBlacklisted(blacklist, pi.hostName, pi.addr);
+}
+
+/* static */
+QString PeerMgr::normalizeBlacklistHost(const QString &host)
+{
+    QString ret = host.trimmed().toLower();
+    while (ret.endsWith(QChar('.'))) // "evil.example." is the same host as "evil.example"
+        ret.chop(1);
+    return ret;
+}
+
+/* static */
+QSet<QString> PeerMgr::parseBlacklist(const QByteArray &json)
+{
+    QSet<QString> ret;
+    const QVariantList entries = Json::parseUtf8(json, Json::ParseOption::RequireArray).toList(); // throws on error
+    for (const auto & v : entries) {
+        if (!Compat::IsMetaType(v, QMetaType::QString))
+            throw Exception("peering blacklist entries must be strings");
+        const QString entry = normalizeBlacklistHost(v.toString());
+        if (entry.isEmpty())
+            continue;
+        ret.insert(entry);
+        // peers announce internationalized hostnames in their ASCII (punycode) form, so also keep that form
+        const bool wild = entry.startsWith(QStringLiteral("*."));
+        if (const QString ace = QString::fromLatin1(QUrl::toAce(wild ? entry.mid(2) : entry)); !ace.isEmpty())
+            ret.insert(wild ? QStringLiteral("*.") + ace : ace);
+    }
+    return ret;
+}
+
+/* static */
+bool PeerMgr::isBlacklisted(const QSet<QString> &blacklist, const QString &hostNameIn, const QHostAddress &addr)
+{
+    if (blacklist.isEmpty())
+        return false;
+    const QString hostName = normalizeBlacklistHost(hostNameIn);
+    if (blacklist.contains(hostName))
+        return true;
+    // "*." + the last two labels of the hostname, e.g. "*.example.com" for "electrum.example.com" (same as ElectrumX)
+    const QStringList labels = hostName.split(QChar('.'));
+    const auto nLabels = labels.size();
+    if (blacklist.contains(QStringLiteral("*.") + labels.mid(nLabels > 2 ? nLabels - 2 : 0).join(QChar('.'))))
+        return true;
+    return !addr.isNull() && blacklist.contains(addr.toString().toLower());
+}
+
 auto PeerMgr::stats() const -> Stats
 {
     QVariantMap ret;
@@ -711,6 +860,8 @@ auto PeerMgr::stats() const -> Stats
 
     ret["peering"] = options->peerDiscovery;
     ret["announce"] = options->peerAnnounceSelf;
+    ret["blacklistUrl"] = blacklistUrl;
+    ret["blacklistEntries"] = blacklist.size();
     ret["activeTimers"] = activeTimerMapForStats();
 
     return ret;

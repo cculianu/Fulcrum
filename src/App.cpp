@@ -46,6 +46,7 @@
 #include <QSslSocket>
 #include <QTemporaryFile>
 #include <QTextStream>
+#include <QUrl>
 
 #include <algorithm>
 #include <array>
@@ -1073,6 +1074,14 @@ void App::parseArgs()
     options->peerAnnounceSelf = ConfParseBool("announce", options->peerAnnounceSelf);
     // 'peering_enforce_unique_ip'
     options->peeringEnforceUniqueIPs = ConfParseBool("peering_enforce_unique_ip", options->peeringEnforceUniqueIPs);
+    // 'peering_blacklist_url' -- an empty value disables the peering blacklist
+    if (conf.hasValue("peering_blacklist_url")) {
+        const QString val = conf.value("peering_blacklist_url").trimmed();
+        if (const QUrl url(val, QUrl::StrictMode);
+                !val.isEmpty() && (!url.isValid() || url.host().isEmpty() || (url.scheme() != "https" && url.scheme() != "http")))
+            throw BadArgs(QString("peering_blacklist_url: \"%1\" is not a valid http or https URL").arg(val));
+        options->peeringBlacklistUrl = val;
+    }
 
     if (conf.hasValue("max_clients_per_ip")) {
         bool ok = false;
