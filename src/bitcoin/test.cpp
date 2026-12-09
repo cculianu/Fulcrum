@@ -724,6 +724,9 @@ TEST_SUITE(crypto)
     };
 
     TEST_CASE(sha256_testvectors) {
+        // Ensure the runtime-detected SIMD/SHA-NI backend (not just the scalar fallback) is active and verified.
+        SHA256AutoDetect();
+        TEST_CHECK(CSHA256::SelfTest());
         TestSHA256(
             "", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
         TestSHA256(
@@ -1121,6 +1124,8 @@ TEST_SUITE(crypto)
     };
 
     TEST_CASE(sha256d64) {
+        SHA256AutoDetect();
+        TEST_CHECK(CSHA256::SelfTest());
         for (int i = 0; i <= 32; ++i) {
             uint8_t in[64 * 32];
             uint8_t out1[32 * 32], out2[32 * 32];

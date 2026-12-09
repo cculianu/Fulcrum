@@ -24,8 +24,9 @@ void Transform(uint32_t *s, const uint8_t *chunk, size_t blocks);
 #endif
 #endif
 
-namespace bitcoin {
-
+// The SIMD implementations live in their own translation units and define these at global scope (see
+// sha256_sse4.cpp and sha256_shani.cpp), so the declarations have to be at global scope too -- declaring them inside
+// `namespace bitcoin` below makes them a different namespace and the linker never finds them.
 namespace sha256d64_sse41 {
 void Transform_4way(uint8_t *out, const uint8_t *in);
 }
@@ -41,6 +42,8 @@ void Transform_2way(unsigned char *out, const unsigned char *in);
 namespace sha256_shani {
 void Transform(uint32_t *s, const unsigned char *chunk, size_t blocks);
 }
+
+namespace bitcoin {
 
 // Internal implementation code.
 namespace {
@@ -759,6 +762,7 @@ std::string SHA256AutoDetect() {
     std::string ret = "standard";
 #if defined(USE_ASM) &&                                                        \
     (defined(__x86_64__) || defined(__amd64__) || defined(__i386__))
+    bool have_ssse3 = false;
     bool have_sse4 = false;
     bool have_xsave = false;
     bool have_avx = false;
@@ -767,6 +771,7 @@ std::string SHA256AutoDetect() {
     bool enabled_avx = false;
 
     (void)AVXEnabled;
+    (void)have_ssse3;
     (void)have_sse4;
     (void)have_avx;
     (void)have_xsave;
@@ -776,16 +781,22 @@ std::string SHA256AutoDetect() {
 
     uint32_t eax, ebx, ecx, edx;
     cpuid(1, 0, eax, ebx, ecx, edx);
+    have_ssse3 = (ecx >> 9) & 1;
     have_sse4 = (ecx >> 19) & 1;
     have_xsave = (ecx >> 27) & 1;
     have_avx = (ecx >> 28) & 1;
     if (have_xsave && have_avx) {
         enabled_avx = AVXEnabled();
     }
-    if (have_sse4) {
-        cpuid(7, 0, eax, ebx, ecx, edx);
-        have_avx2 = (ebx >> 5) & 1;
-        have_shani = (ebx >> 29) & 1;
+    if (have_ssse3 && have_sse4) {
+        uint32_t max_leaf = 0;
+        cpuid(0, 0, max_leaf, ebx, ecx, edx);
+        // Leaf 7 does not exist on every CPU that reports SSE4.1 (and some hypervisors return garbage for it).
+        if (max_leaf >= 7) {
+            cpuid(7, 0, eax, ebx, ecx, edx);
+            have_avx2 = (ebx >> 5) & 1;
+            have_shani = (ebx >> 29) & 1;
+        }
     }
 
 #if defined(ENABLE_SHANI) && !defined(BUILD_BITCOIN_INTERNAL)
