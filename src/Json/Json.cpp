@@ -115,14 +115,23 @@ namespace {
         }
 
         void jsonEscape(const QByteArray & inS) {
-            for (const auto ch : inS) {
-                const char * const escStr = escapes[uint8_t(ch)];
-
-                if (escStr)
+            // Most strings serialized here are hex (headers, hashes, transactions, scripts) and need no escaping.
+            // Copy runs of unescaped bytes in a single write() instead of calling put() byte by byte.
+            const char *p = inS.constData();
+            const char * const end = p + inS.size();
+            const char * runStart = p;
+            while (p < end) {
+                if (const char * const escStr = escapes[uint8_t(*p)]) {
+                    if (p > runStart)
+                        write(runStart, size_t(p - runStart));
                     *this << escStr;
-                else
-                    put(ch);
+                    runStart = ++p;
+                } else {
+                    ++p;
+                }
             }
+            if (p > runStart)
+                write(runStart, size_t(p - runStart));
         }
 
         /// In order to ensure we can read back what we write, and also to avoid stack overflow, we limit

@@ -103,6 +103,15 @@ public:
     /// (and *errStr will contain the error message).
     std::vector<QByteArray> readRecords(uint64_t recNumStart, size_t count, QString *errStr = nullptr) const;
 
+    /// Thread-safe. Reads up to `count` consecutive records starting at `recNumStart` and appends their bytes to
+    /// `out` (so `out` grows by recordSize() per record). Returns the number of records appended; a short count
+    /// means the array ended or a record could not be read (and *errStr is set in the latter case).
+    ///
+    /// This exists for callers that only want the bytes in one buffer and would treat the per-record QByteArrays of
+    /// readRecords() as pure overhead. Serving a run of block headers is the motivating case: 2016 headers of 80
+    /// bytes each are 2016 allocations, and the allocation is most of the cost of the request.
+    size_t readRecordsAppendTo(uint64_t recNumStart, size_t count, QByteArray *out, QString *errStr = nullptr) const;
+
 
     /// Thread-safe. Under non-error circumstances, the returned array will be of the same size as the recNums array,
     /// with corresponding indices containing the data obtained per recNum. On error the returned array will be shorter
