@@ -347,6 +347,61 @@ std::vector<QByteArray> DBRecordArray::readRecords(const uint64_t recNumStart, s
     return ret;
 }
 
+size_t DBRecordArray::readRecordsAppendTo(const uint64_t recNumStart, size_t count, QByteArray *out,
+                                          QString *errStr) const
+{
+    std::shared_lock g(rwlock);
+    const uint64_t nR = nRecs.load();
+    count = nR > recNumStart ? std::min(count, static_cast<size_t>(nR - recNumStart)) : 0u;
+    if (!count || !out) {
+        if (errStr) *errStr = !out ? "readRecordsAppendTo called with a null out parameter"
+                                   : "readRecordsAppendTo specification is out of range";
+        return 0;
+    }
+
+    // A run of records spans a handful of buckets (a bucket holds `bucketNRecs` records). Fetch all of them with one
+    // MultiGet, which amortizes the per-key overhead of a point lookup, and then copy the records straight into the
+    // caller's buffer. This is the bulk-read fast path: for block headers a request of 2016 headers is 252 buckets,
+    // and those lookups (not the copying) are what the request spends its time on.
+    const uint64_t firstBucket = recordNumToBucketNum(recNumStart), lastBucket = recordNumToBucketNum(recNumStart + count - 1);
+    std::map<VarIntBE, ByteView> buckets; // ordered by key, which MultiGet's `sorted` mode wants
+    for (uint64_t b = firstBucket; b <= lastBucket; ++b) buckets.try_emplace(makeKey(b), ByteView{});
+    std::vector<rocksdb::PinnableSlice> values(buckets.size()); // must outlive `buckets`' ByteViews
+    {
+        std::vector<rocksdb::Slice> keys;
+        keys.reserve(buckets.size());
+        for (const auto & [k, _] : buckets) keys.emplace_back(k.byteView().toStringView());
+        std::vector<rocksdb::Status> statuses(keys.size());
+        db.MultiGet(ropts, &cf, keys.size(), keys.data(), values.data(), statuses.data(), /* sorted = */ true);
+        auto it = buckets.begin();
+        for (size_t i = 0; i < keys.size(); ++i, ++it) {
+            if (!statuses[i].ok()) [[unlikely]] {
+                if (errStr)
+                    *errStr = QString("DB error for %1. Bucket number %2 is missing from the DB? Error was: %3")
+                                  .arg(name()).arg(it->first.value<quint64>())
+                                  .arg(QString::fromStdString(statuses[i].ToString()));
+                return 0;
+            }
+            it->second = values[i];
+        }
+    }
+
+    out->resize(out->size() + qsizetype(count * recSz)); // one allocation for the whole run
+    char *dst = out->data() + (out->size() - qsizetype(count * recSz));
+    size_t n = 0;
+    for (uint64_t recNum = recNumStart; n < count; ++recNum, ++n, dst += recSz) {
+        const size_t offset = recordNumOffsetFromBucketBase(recNum);
+        const auto & bucketBytes = buckets[recordNumToBucketNum(recNum)];
+        if (offset + recSz > bucketBytes.size()) [[unlikely]] {
+            if (errStr) *errStr = QString("Unable to read record %1 from DB %2").arg(recNum).arg(name());
+            break;
+        }
+        std::memcpy(dst, bucketBytes.charData() + offset, recSz);
+    }
+    out->resize(out->size() - qsizetype((count - n) * recSz)); // trim the unused tail
+    return n;
+}
+
 std::vector<QByteArray> DBRecordArray::readRandomRecords(const std::span<const uint64_t> recNums, QString *errStr,
                                                          const bool continueOnError) const
 {

@@ -1355,39 +1355,34 @@ void Server::rpc_blockchain_block_headers(Client *c, const RPC::BatchId batchId,
     const bool headersAsList = c->info.protocolVersion >= Version{1, 6, 0}; // in protocol 1.6.0 we return a list, not a concatenated string
     generic_do_async(c, batchId, m.id, [height, count, cp_height, headersAsList, this] {
         // EX doesn't seem to return error here if invalid height/no results, so we will do same.
-        const auto hdrs = storage->headersFromHeight(height, std::min(count, MAX_COUNT));
-        const size_t nHdrs = hdrs.size();
         constexpr size_t hdrSz = BTC::GetBlockHeaderSize(), hdrHexSz = hdrSz*2u;
+        QByteArray rawHeaders;
+        QString hdrErr;
+        const size_t nHdrs = storage->headersFromHeightAppendTo(height, std::min(count, MAX_COUNT), &rawHeaders, &hdrErr);
+        if (nHdrs * hdrSz != size_t(rawHeaders.size())) [[unlikely]] {
+            // this should never happen.
+            Error() << "Header data for height " << height << " is " << rawHeaders.size() << " bytes for " << nHdrs
+                    << " headers (" << hdrErr << ")! Database corruption likely! FIXME!";
+            throw RPCError("Server header store invalid", RPC::Code_InternalError);
+        }
         QVariantMap resp{
             {"count", quint32(nHdrs)},
             {"max", MAX_COUNT}
         };
-        auto getHeaderAndCheckSize = [&](size_t i) -> const QByteArray & {
-            const auto & hdr = hdrs[i];
-            if (hdr.size() != QByteArray::size_type(hdrSz)) [[unlikely]] { // ensure header looks the right size
-                // this should never happen.
-                Error() << "Header size from db height " << i + height << " is not " << hdrSz << " bytes! Database corruption likely! FIXME!";
-                throw RPCError("Server header store invalid", RPC::Code_InternalError);
-            }
-            return hdr;
-        };
         if (headersAsList) {
             // Protocol version 1.6.0 and above, return a list of hex headers
             QVariantList headers;
-            headers.reserve(nHdrs);
+            headers.reserve(qsizetype(nHdrs));
             for (size_t i = 0; i < nHdrs; ++i) {
-                const auto & hdr = getHeaderAndCheckSize(i);
+                const auto hdr = QByteArray::fromRawData(rawHeaders.constData() + qsizetype(i * hdrSz), qsizetype(hdrSz));
                 headers.push_back(Util::ToHexFast(hdr));
             }
             resp["headers"] = headers;
         } else {
             // Protocol version < 1.6.0, return a concatenated string of header hex
             QByteArray hexHeaders(QByteArray::size_type(nHdrs * hdrHexSz), Qt::Uninitialized);
-            for (size_t i = 0, offset = 0; i < nHdrs; ++i, offset += hdrHexSz) {
-                const auto & hdr = getHeaderAndCheckSize(i);
-                // fast, in-place conversion to hex
-                Util::ToHexFastInPlace(hdr, hexHeaders.data() + offset, hdrHexSz);
-            }
+            if (!hexHeaders.isEmpty() && !Util::ToHexFastInPlace(rawHeaders, hexHeaders.data(), size_t(hexHeaders.size()))) [[unlikely]]
+                throw RPCError("Server header store invalid", RPC::Code_InternalError);
             if (hexHeaders.isEmpty())
                 resp["hex"] = QString(""); // we cast to QString to prevent JSON null for empty string ""
             else

@@ -171,6 +171,30 @@ BENCH_SUITE_END()
 // ---test util
 TEST_SUITE(util)
 
+TEST_CASE("ToHexFastInPlace with an exact-sized buffer") {
+    QByteArray input;
+    // 0..64 with a guard byte on each side catches the tail-handling bugs (a SIMD loop that leaves the tail to a
+    // scalar loop, which is where an off-by-2*offset mistake hides); the extra sizes cover the 16-byte boundary,
+    // an odd length past it, and a large buffer that is not a multiple of 16.
+    for (int size = 0; size <= 64; ++size) {
+        const QByteArray expected = input.toHex();
+        QByteArray output(expected.size() + 2, '#');
+        TEST_CHECK(Util::ToHexFastInPlace(input, output.data() + 1, size_t(expected.size())));
+        TEST_CHECK_MESSAGE(output == '#' + expected + '#', "input size " + std::to_string(size));
+        // ... and the same through the convenience wrapper, which allocates the destination itself
+        TEST_CHECK_MESSAGE(Util::ToHexFast(input) == expected, "ToHexFast input size " + std::to_string(size));
+        input.append(char((size * 37 + 11) & 0xff));
+    }
+    for (const int size : {127, 128, 129, 255, 256, 257, 1000, 4097}) {
+        while (input.size() < size) input.append(char((input.size() * 37 + 11) & 0xff));
+        const QByteArray expected = input.left(size).toHex();
+        QByteArray output(expected.size() + 2, '#');
+        TEST_CHECK(Util::ToHexFastInPlace(input.left(size), output.data() + 1, size_t(expected.size())));
+        TEST_CHECK_MESSAGE(output == '#' + expected + '#', "input size " + std::to_string(size));
+        TEST_CHECK(Util::ToHexFast(input.left(size)) == expected);
+    }
+};
+
 const std::map<QString, QString> map{
     { "hello", "hi" }, { "foo", "bar" }, { "biz", "baz" }, { "fulcrum", "rocks" }, { "booyaka", "sha" },
 };

@@ -2801,6 +2801,26 @@ auto Storage::hashForHeight(BlockHeight height, QString *err) const -> std::opti
     return std::nullopt;
 }
 
+auto Storage::headersFromHeightAppendTo(BlockHeight height, unsigned count, QByteArray *out, QString *err) const -> size_t
+{
+    if (err) err->clear();
+    if (!out) {
+        if (err) *err = "headersFromHeightAppendTo called with a null out parameter";
+        return 0;
+    }
+    SharedLockGuard g(p->blocksLock); // to ensure clients get a consistent view
+    const int num = std::min(1 + latestTip().first - int(height), int(count)); // takes headerVerifierLock briefly, so do after blocksLock
+    if (num <= 0) {
+        if (err) *err = "No headers in the specified range";
+        return 0;
+    }
+    QString errStr;
+    const size_t n = p->db.headersDRA->readRecordsAppendTo(height, size_t(num), out, &errStr);
+    if (err && err->isEmpty() && !errStr.isEmpty()) *err = errStr;
+    if (n != size_t(num) && err && err->isEmpty()) *err = "short header count returned from headers file";
+    return n;
+}
+
 /// Convenient batched alias for above. Returns a set of headers starting at height. May return < count if not
 /// all headers were found. Thead safe.
 auto Storage::headersFromHeight(BlockHeight height, unsigned count, QString *err) const -> std::vector<Header>

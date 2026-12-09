@@ -130,6 +130,11 @@ public:
     /// since it uses the RocksDB MultiGet API. Does not throw.
     std::vector<Header> headersFromHeight(BlockHeight height, unsigned count, QString *err = nullptr) const;
 
+    /// Like the above, but appends the headers to `out` as one contiguous run of raw header bytes (growing `out` by
+    /// headerSize() per header) instead of allocating one QByteArray per header. Returns the number of headers
+    /// appended. Thread safe. Does not throw.
+    size_t headersFromHeightAppendTo(BlockHeight height, unsigned count, QByteArray *out, QString *err = nullptr) const;
+
     /// Convenience. Given a block height, return the block hash.
     std::optional<HeaderHash> hashForHeight(BlockHeight height, QString *err = nullptr) const;
 

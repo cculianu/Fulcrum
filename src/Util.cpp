@@ -61,6 +61,11 @@
 
 #include <cctype>
 #include <cstddef>             // for std::byte, offsetof()
+
+#if (defined(__x86_64__) || defined(__amd64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define FULCRUM_HAVE_X86_SSSE3_HEX 1
+#endif
 #include <cstring>             // for strerror
 #include <iostream>
 #include <mutex>
@@ -297,6 +302,42 @@ namespace Util {
             ret.clear();
         return ret;
     }
+#ifdef FULCRUM_HAVE_X86_SSSE3_HEX
+    namespace {
+        /// 16 bytes -> 32 hex characters using pshufb nibble lookup and vector interleaving.
+        /// Only called after runtime verification that the CPU supports SSSE3.
+        __attribute__((target("ssse3"))) void hexEncodeSSSE3(const uint8_t *in, char *out, size_t nBytes)
+        {
+            const __m128i hexDigits = _mm_setr_epi8(
+                '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f');
+            const __m128i nibbleMask = _mm_set1_epi8(0x0f);
+            size_t i = 0;
+            for (; i + 16 <= nBytes; i += 16) {
+                const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i *>(in + i));
+                const __m128i hi = _mm_and_si128(_mm_srli_epi16(bytes, 4), nibbleMask);
+                const __m128i lo = _mm_and_si128(bytes, nibbleMask);
+                const __m128i hiChars = _mm_shuffle_epi8(hexDigits, hi);
+                const __m128i loChars = _mm_shuffle_epi8(hexDigits, lo);
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(out + 2 * i), _mm_unpacklo_epi8(hiChars, loChars));
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(out + 2 * i + 16), _mm_unpackhi_epi8(hiChars, loChars));
+            }
+            for (; i < nBytes; ++i) {
+                static const char map[] = "0123456789abcdef";
+                out[2 * i] = map[in[i] >> 4];
+                out[2 * i + 1] = map[in[i] & 0xf];
+            }
+        }
+        bool haveSSSE3()
+        {
+            static const bool ret = [] {
+                __builtin_cpu_init();
+                return __builtin_cpu_supports("ssse3");
+            }();
+            return ret;
+        }
+    } // namespace
+#endif
+
     bool ToHexFastInPlace(const QByteArray &ba, char *out, size_t bufsz)
     {
         static const char hexmap[513] =
@@ -310,6 +351,12 @@ namespace Util {
         const int size = ba.size();
         if (bufsz < size_t(size*2))
             return false;
+#ifdef FULCRUM_HAVE_X86_SSSE3_HEX
+        if (size >= 32 && haveSSSE3()) {
+            hexEncodeSSSE3(reinterpret_cast<const uint8_t *>(ba.constData()), out, size_t(size));
+            return true;
+        }
+#endif
         const uint8_t *cur = reinterpret_cast<const uint8_t *>(ba.constData()), * const end = cur + size;
         for (const char *nibbles; cur < end; ++cur, out += 2) {
             nibbles = &hexmap[*cur * 2];
