@@ -77,6 +77,12 @@ DEFINES += QT_DEPRECATED_WARNINGS
 # This enables those functions.
 DEFINES += USE_QT_IN_BITCOIN
 
+# Enable the x86-64 SSE4 and SHA-NI SHA-256 implementations (runtime-dispatched via cpuid in sha256.cpp, falling back
+# to the generic C transform on CPUs without them).
+contains(QT_ARCH, x86_64) {
+    DEFINES += USE_ASM ENABLE_SHANI
+}
+
 # You can also make your code fail to compile if it uses deprecated APIs.
 # In order to do so, uncomment the following line.
 # You can also select to disable deprecated APIs only up to a certain version of Qt.
@@ -478,6 +484,7 @@ SOURCES += \
     bitcoin/crypto/ripemd160.cpp \
     bitcoin/crypto/sha1.cpp \
     bitcoin/crypto/sha256.cpp \
+    bitcoin/crypto/sha256_shani.cpp \
     bitcoin/crypto/sha256_sse4.cpp \
     bitcoin/crypto/sha512.cpp \
     bitcoin/hash.cpp \
