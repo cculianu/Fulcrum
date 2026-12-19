@@ -185,9 +185,10 @@ public:
     /// as well as modify the utxo set with spends / new outputs, and generate undo info for the block in the db if
     /// the block is accepted.  A successful return from this function without throwing indicates success.
     ///
-    /// Note: you can only add blocks in serial sequence from 0 -> latest.
+    /// Optional next block is only a read-ahead hint. Its inputs must remain
+    /// immutable while queued. Always commit in serial sequence from 0 -> latest.
     void addBlock(PreProcessedBlockPtr ppb, bool alsoSaveUnfoInfo, unsigned num2ReserveAfter = 0, bool notifySubs = false,
-                  bool trackRecentBlockTxHashes = false);
+                  bool trackRecentBlockTxHashes = false, const PreProcessedBlockPtr &next = {});
 
     /// Thread-safe.  Will attempt to undo the latest block that was previously added via a successfully completed call
     /// to addBlock().  This should be called if addBlock throws HeaderVerificationFailure. This function may throw
