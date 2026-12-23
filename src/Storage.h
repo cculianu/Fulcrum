@@ -256,9 +256,10 @@ public:
     using History = std::vector<HistoryItem>;
 
     /// Thread-safe. Will return an empty vector if the confirmed history size exceeds max_history, or a truncated
-    /// vector if the confirmed + unconfirmed history exceeds max_history.
+    /// vector if the confirmed + unconfirmed history exceeds max_history. With `throwIfTooLarge`, throws
+    /// HistoryTooLarge instead, so a caller can tell "too large" apart from "no history".
     History getHistory(const HashX &, bool includeConfirmed, bool includeMempool, BlockHeight fromHeight = 0,
-                       std::optional<BlockHeight> optToHeight = std::nullopt) const;
+                       std::optional<BlockHeight> optToHeight = std::nullopt, bool throwIfTooLarge = false) const;
 
     /// Thread-safe. Will return a truncated vector if the history size exceeds rpa_max_history. Range is [from, end)
     History getRpaHistory(const Rpa::Prefix &prefix, bool includeConfirmed, bool includeMempool,
