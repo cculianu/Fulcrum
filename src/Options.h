@@ -299,7 +299,7 @@ public:
     unsigned maxBatch = defaultMaxBatch;
 
     // config: anon_logs
-    static constexpr bool defaultAnonLogs = false;
+    static constexpr bool defaultAnonLogs = true;
     bool anonLogs = defaultAnonLogs; ///< if true, we hide IP addresses, Bitcoin addresses, and txid's from the Log()
 
     // CLI: --pidfile
