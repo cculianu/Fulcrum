@@ -4554,7 +4554,7 @@ static auto GetMaxHistoryCtrFunc(const QString &name, const QString &itemName, s
 }
 
 auto Storage::getHistory(const HashX & hashX, bool conf, bool unconf, BlockHeight fromHeight,
-                         std::optional<BlockHeight> optToHeight) const -> History
+                         std::optional<BlockHeight> optToHeight, bool throwIfTooLarge) const -> History
 {
     History ret;
     if (hashX.length() != HashLen)
@@ -4565,10 +4565,14 @@ auto Storage::getHistory(const HashX & hashX, bool conf, bool unconf, BlockHeigh
         SharedLockGuard g(p->blocksLock);  // makes sure history doesn't mutate from underneath our feet
         if (conf) {
             static const QString err("Error retrieving history for a script hash");
-            auto nums_opt = GenericDBGet<TxNumVec>(p->db, p->db.shist, hashX, true, err, false, p->db.defReadOpts);
-            if (nums_opt.has_value()) {
-                const auto & nums = *nums_opt;
-                IncrementCtrAndThrowIfExceedsMaxHistory(nums.size());
+            // Read the raw value and count its entries (6 bytes each) before deserializing, so a history over
+            // max_history is refused without building a vector of millions of TxNums under blocksLock.
+            const auto raw = GenericDBGet<QByteArray>(p->db, p->db.shist, hashX, true, err, false, p->db.defReadOpts);
+            if (raw.has_value()) {
+                IncrementCtrAndThrowIfExceedsMaxHistory(size_t(raw->size()) / CompactTXO::compactTxNumSize());
+                bool ok{};
+                const auto nums = Deserialize<TxNumVec>(*raw, &ok);
+                if (!ok) throw DatabaseSerializationError(err + ": bad TxNumVec");
                 ret.reserve(nums.size());
                 // Heights come from an in-memory map, and hashes from the txhash cache when present. Resolve both
                 // in order, and collect the items whose hash has to be read from the db.
@@ -4630,6 +4634,9 @@ auto Storage::getHistory(const HashX & hashX, bool conf, bool unconf, BlockHeigh
                     ret.emplace_back(/* HistoryItem: */ tx->hash, tx->hasUnconfirmedParents() ? -1 : 0, tx->fee);
             }
         }
+    } catch (const HistoryTooLarge &e) {
+        if (throwIfTooLarge) throw;
+        Warning(Log::Magenta) << __func__ << ": " << e.what();
     } catch (const std::exception &e) {
         Warning(Log::Magenta) << __func__ << ": " << e.what();
     }

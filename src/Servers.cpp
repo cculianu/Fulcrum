@@ -1686,7 +1686,15 @@ QVariantList ServerBase::getHistoryCommon(const HashX &sh, bool mempoolOnly, con
     const bool includeConfirmed = !mempoolOnly;
     const bool includeMempool = mempoolOnly || !fromTo.second.has_value();
     // the `items` result is already sorted
-    const auto items = storage->getHistory(sh, includeConfirmed, includeMempool, fromTo.first, fromTo.second);
+    Storage::History items;
+    try {
+        items = storage->getHistory(sh, includeConfirmed, includeMempool, fromTo.first, fromTo.second,
+                                    /* throwIfTooLarge = */ true);
+    } catch (const HistoryTooLarge &) {
+        // An error, not [], so a client can tell this apart from an address with no history (issue #319)
+        throw RPCError(QString("History too large (limit: %1)").arg(options->maxHistory),
+                       RPC::ErrorCodes::Code_App_LimitExceeded);
+    }
     for (const auto & item : items) {
         QVariantMap m{
             { "tx_hash" , Util::ToHexFast(item.hash) },
