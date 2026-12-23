@@ -58,6 +58,7 @@
 #include <QVector> // we use this for the Height2Hash cache to save on memcopies since it's implicitly shared.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -82,6 +83,7 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <unordered_set>
 #include <vector>
 
 DatabaseError::~DatabaseError(){} // weak vtable warning suppression
@@ -1208,6 +1210,58 @@ namespace {
             if (st->err) std::rethrow_exception(st->err);
         }
     };
+
+    // Values are indexed by the original input number. Leave same-block spends
+    // to the existing in-block path. An empty slot uses the normal Get path.
+    using InputReads = std::vector<std::optional<TXOInfo>>;
+
+    InputReads readBlockInputs(rocksdb::DB &db, rocksdb::ColumnFamilyHandle *cf,
+                               const rocksdb::ReadOptions &opts, const PreProcessedBlock &block,
+                               const PreProcessedBlock *pending = nullptr)
+    {
+        if (block.inputs.size() < 32) return {};
+        InputReads result(block.inputs.size());
+        // At most one uncommitted block can separate the read from its use.
+        // Exclude every txid it creates or spends (conservative for siblings).
+        // Re-read those inputs only after that block's atomic batch is visible.
+        std::unordered_set<TxHash, HashHasher> touched;
+        if (pending) {
+            touched.reserve(pending->txInfos.size() + pending->inputs.size());
+            for (const auto &tx : pending->txInfos) touched.insert(tx.hash);
+            for (const auto &in : pending->inputs) touched.insert(in.prevoutHash);
+        }
+        // Bound transient pins and keep key bytes alive until MultiGet returns.
+        constexpr size_t batchSize = 256;
+        std::array<QByteArray, batchSize> keys;
+        std::array<rocksdb::Slice, batchSize> slices;
+        std::array<rocksdb::PinnableSlice, batchSize> values;
+        std::array<rocksdb::Status, batchSize> statuses;
+        std::array<size_t, batchSize> positions;
+        for (size_t input = 1; input < block.inputs.size();) {
+            size_t n = 0;
+            for (; input < block.inputs.size() && n < batchSize; ++input) {
+                const auto &in = block.inputs[input];
+                if (in.parentTxOutIdx || (pending && touched.contains(in.prevoutHash))) continue;
+                positions[n] = input;
+                keys[n] = Serialize(TXO{in.prevoutHash, in.prevoutN});
+                slices[n] = ToSlice(keys[n]);
+                ++n;
+            }
+            if (!n) continue;
+            db.MultiGet(opts, cf, n, slices.data(), values.data(), statuses.data());
+            for (size_t j = 0; j < n; ++j) {
+                // Keep error reporting identical for absent or malformed entries:
+                // fall back to utxoGetFromDB when an entry couldn't be decoded.
+                if (statuses[j].ok()) {
+                    bool ok = false;
+                    auto info = Deserialize<TXOInfo>(FromSlice(values[j]), &ok);
+                    if (ok) result[positions[j]] = std::move(info);
+                }
+                values[j].Reset();
+            }
+        }
+        return result;
+    }
 } // namespace
 
 struct Storage::Pvt
@@ -1358,6 +1412,11 @@ struct Storage::Pvt
 
     Tic lastWarned; ///< to rate-limit potentially spammy warning messages (guarded by blocksLock)
 
+    // Accessed only with blocksLock held. A pending read is consumed at
+    // most once, by the very next addBlock for the same queued object.
+    std::weak_ptr<PreProcessedBlock> readAheadBlock;
+    InputReads readAhead;
+    std::unique_ptr<CoTask> readAheadWorker;
     std::unique_ptr<CoTask> blocksWorker; ///< work to be done in parallel can be submitted to this co-task in addBlock and undoLatestBlock
 
     /// Info specific to the `rpa` index
@@ -2458,6 +2517,7 @@ void Storage::cleanup()
 {
     stop(); // joins our thread
     if (p->historyLookupPool) p->historyLookupPool.reset(); // kill the pool
+    p->readAheadWorker.reset();
     if (p->blocksWorker) p->blocksWorker.reset(); // stop the co-task
     if (txsubsmgr) txsubsmgr->cleanup();
     if (dspsubsmgr) dspsubsmgr->cleanup();
@@ -3669,7 +3729,8 @@ std::optional<TXOInfo> Storage::utxoGet(const TXO &txo)
     return ret;
 }
 
-void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserve, bool notifySubs, const bool trackRecentBlockTxHashes)
+void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserve, bool notifySubs, const bool trackRecentBlockTxHashes,
+                       const PreProcessedBlockPtr &next)
 {
     assert(bool(ppb) && bool(p));
 
@@ -3695,6 +3756,12 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
         std::scoped_lock guard(p->blocksLock, p->headerVerifierLock, p->blkInfoLock, p->mempoolLock);
 
         rocksdb::WriteBatch batch; // all writes to DB go through this batch in order to ensure atomicity
+
+        InputReads reads;
+        if (p->readAheadBlock.lock() == ppb && p->readAhead.size() == ppb->inputs.size())
+            reads.swap(p->readAhead);
+        p->readAheadBlock.reset();
+        p->readAhead.clear();
 
         const auto blockTxNum0 = p->txNumNext.load();
 
@@ -3758,6 +3825,23 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                 // save raw header back to our buffer -- this will be used at the end of this function to add it to the db
                 // after everything completes successfully.
                 rawHeader = p->headerVerifier.lastHeaderProcessed().second;
+            }
+
+            // Inputs and txInfos are immutable during addBlock. The worker
+            // never touches the write batch. Join it even on early exit.
+            InputReads nextReads;
+            CoTask::Future prefetch;
+            if (!notifySubs && next && next->height == ppb->height + 1 && next->inputs.size() >= 32) {
+                try {
+                    if (!p->readAheadWorker)
+                        p->readAheadWorker = std::make_unique<CoTask>("UTXO lookahead");
+                    prefetch = p->readAheadWorker->submitWork([&] {
+                        nextReads = readBlockInputs(*p->db.get(), p->db.utxoset, p->db.defReadOpts, *next, ppb.get());
+                    });
+                } catch (...) {
+                    // Worker setup is optional. Join any partially submitted work.
+                    p->readAheadWorker.reset();
+                }
             }
 
             setDirty(batch, true); // <--  no turning back. we set it dirty in case rocksdb atomicity fails here; if the app crashes unexpectedly while this is set, on next restart it will refuse to run and insist on a clean resynch if this is true.
@@ -3841,8 +3925,9 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                     }
 
                     // add spends (process inputs)
+                    if (reads.empty()) reads = readBlockInputs(*p->db.get(), p->db.utxoset, p->db.defReadOpts, *ppb);
                     unsigned inum = 0;
-                    for (auto & in : ppb->inputs) {
+                    for (const auto &in : ppb->inputs) {
                         const TXO txo{.txHash = in.prevoutHash, .outN = in.prevoutN};
                         if (!inum) {
                             // coinbase.. skip
@@ -3850,7 +3935,8 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                             // was an input that was spent in this block so it's ok to skip.. we never added it to utxo set
                             if constexpr (debugPrt)
                                 Debug() << "Skipping input " << txo.toString() << ", spent in this block (output # " << *in.parentTxOutIdx << ")";
-                        } else if (std::optional<TXOInfo> opt = utxoGetFromDB(txo)) {
+                        } else if (auto opt = !reads.empty() && reads[inum]
+                                                  ? std::move(reads[inum]) : utxoGetFromDB(txo)) {
                             const TXOInfo & info = *opt;
                             if (info.confirmedHeight.has_value() && *info.confirmedHeight != ppb->height) {
                                 // was a prevout from a previos block.. so the ppb didn't have it in the 'involving hashx' set..
@@ -4021,6 +4107,15 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                 throw DatabaseError(QString("Batch write fail for block height %1: %2").arg(ppb->height).arg(StatusString(st)));
 
             undoVerifierOnScopeEnd.disable(); // indicate to the "Defer" object declared at the top of this function that it shouldn't undo anything anymore as we are happy now with the db state now.
+            if (prefetch.future.valid()) {
+                try {
+                    prefetch.future.get();
+                    p->readAheadBlock = next;
+                    p->readAhead = std::move(nextReads);
+                } catch (...) {
+                    // This block is committed. Read the next one synchronously.
+                }
+            }
         }
 
         // If we are in "notify" mode then it's after initial synch, so be cautious and do SyncWAL for each block for
@@ -4104,6 +4199,8 @@ BlockHeight Storage::undoLatestBlock(bool notifySubs)
         // take all locks now.. since this is a Big Deal. TODO: add more locks here?
         std::scoped_lock guard(p->blocksLock, p->headerVerifierLock, p->blkInfoLock, p->mempoolLock);
 
+        p->readAheadBlock.reset();
+        p->readAhead.clear();
         const Tic t0;
 
         // NOTE: For very full mempools, this clear has the potential to stall the app after the reorg
@@ -5784,6 +5881,73 @@ namespace {
 #ifdef ENABLE_TESTS
 #include "Storage/RecordFile.h"
 #include "ankerl/unordered_dense.h"
+#include "tests/Tests.h"
+#include <QTemporaryDir>
+
+TEST_SUITE(blockinputreads)
+
+TEST_CASE(preserve_input_positions) {
+    QTemporaryDir dir;
+    TEST_CHECK(dir.isValid());
+    if (!dir.isValid()) return;
+    rocksdb::Options opts;
+    opts.create_if_missing = true;
+    std::unique_ptr<rocksdb::DB> db;
+    auto status = Compat::DBOpen(opts, dir.path().toStdString(), &db);
+    TEST_CHECK_MESSAGE(status.ok(), status.ToString());
+    if (!status.ok()) return;
+    auto *cf = db->DefaultColumnFamily();
+    PreProcessedBlock block;
+    block.inputs.resize(4);
+    TEST_CHECK(readBlockInputs(*db, cf, {}, block).empty());
+
+    // Put the coinbase and a same-block spend in the DB as well, so a lookup
+    // for either would be visible. Cross one full MultiGet batch.
+    block.inputs.resize(263);
+    rocksdb::WriteBatch batch;
+    for (unsigned i = 0; i < block.inputs.size(); ++i) {
+        auto &in = block.inputs[i];
+        in.prevoutHash = QByteArray(HashLen, i == 5 ? 'x' : i == 6 ? 'y' : 'a');
+        in.prevoutN = i;
+        if (i == 2) in.parentTxOutIdx = 0;
+        if (i == 3) continue; // missing
+        TXOInfo info;
+        info.amount = bitcoin::Amount::satoshi();
+        info.hashX = QByteArray(HashLen, 'b');
+        info.txNum = i;
+        const auto key = Serialize(TXO{in.prevoutHash, in.prevoutN});
+        const auto value = i == 4 ? QByteArray("bad") : Serialize(info);
+        TEST_CHECK(batch.Put(cf, ToSlice(key), ToSlice(value)).ok());
+    }
+    TEST_CHECK(db->Write({}, &batch).ok());
+    const auto reads = readBlockInputs(*db, cf, {}, block);
+    TEST_CHECK_EQUAL(reads.size(), block.inputs.size());
+    for (size_t i = 0; i < reads.size(); ++i) {
+        if (i == 0 || i == 2 || i == 3 || i == 4)
+            TEST_CHECK(!reads[i]);
+        else
+            TEST_CHECK(reads[i] && reads[i]->txNum == i);
+    }
+
+    // Even if already in the DB, both a newly created txid and a sibling
+    // of an output spent by the pending block must wait for its commit.
+    PreProcessedBlock pending;
+    pending.txInfos.resize(1);
+    pending.txInfos[0].hash = block.inputs[5].prevoutHash;
+    pending.inputs.resize(1);
+    pending.inputs[0].prevoutHash = block.inputs[6].prevoutHash;
+    pending.inputs[0].prevoutN = 0;
+    const auto ahead = readBlockInputs(*db, cf, {}, block, &pending);
+    TEST_CHECK_EQUAL(ahead.size(), block.inputs.size());
+    if (ahead.size() == block.inputs.size()) {
+        TEST_CHECK(!ahead[5]);
+        TEST_CHECK(!ahead[6]);
+        TEST_CHECK(ahead[7] && ahead[7]->txNum == 7);
+    }
+};
+
+TEST_SUITE_END()
+
 namespace {
 
     template<size_t NB>

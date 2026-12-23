@@ -830,6 +830,9 @@ struct Controller::StateMachine
     BTC::Net net = BTC::Net::Invalid;  ///< This gets set by calls to getblockchaininfo by parsing the "chain" in the resulting dict
 
     ankerl::unordered_dense::map<unsigned, VarDLTaskResult> dlResults; // mapping of height -> variant[PreProcessedBlock|RpaOnlyModeDataPtr] (we use ankerl because it's faster for frequent updates)
+    // One queued flush per sync. Its identity also prevents a stale callback
+    // from releasing a block belonging to a replacement state machine.
+    std::shared_ptr<const unsigned> queuedDrain;
     unsigned startheight = 0, ///< the height we started at
              endHeight = 0; ///< the final (inclusive) block height we expect to receive to pronounce the synch done
 
@@ -1524,13 +1527,40 @@ void Controller::process_PrintProgress(const QString &verb, unsigned height, siz
     }
 }
 
-void Controller::process_DownloadingBlocks()
+bool Controller::canReadAhead() const
+{
+    // A second block's decoded inputs take extra memory. Keep the normal
+    // queue and synchronous reads on smaller DB budgets.
+    return sm->state == StateMachine::State::DownloadingBlocks && !masterNotifySubsFlag
+           && options->db.maxMem >= options->db.autoDefaultMaxMem;
+}
+
+void Controller::process_DownloadingBlocks(bool flushHead)
 {
     unsigned ct [[maybe_unused]] = 0;
 
     bool isRpa = false;
 
     for (auto it = sm->dlResults.find(sm->dlResultsHtNext); it != sm->dlResults.end() && !stopFlag; it = sm->dlResults.find(sm->dlResultsHtNext)) {
+        // Allow already posted putBlock signals to supply the read-ahead
+        // hint. Only defer an unpaired tail during initial block sync. Never
+        // wait for a download or defer the tip, notifications or RPA work.
+        const auto height = it->first;
+        if (!flushHead && canReadAhead()
+            && std::holds_alternative<PreProcessedBlockPtr>(it->second)
+            && height < sm->endHeight && !sm->dlResults.contains(height + 1u)) {
+            if (sm->queuedDrain) return;
+            const auto ticket = sm->queuedDrain = std::make_shared<const unsigned>(height);
+            if (QMetaObject::invokeMethod(this, [this, ticket] {
+                if (!sm || sm->queuedDrain != ticket) return;
+                sm->queuedDrain.reset();
+                if (stopFlag || sm->state != StateMachine::State::DownloadingBlocks) return;
+                // If more blocks arrived, the new tail gets its own turn.
+                process_DownloadingBlocks(sm->dlResultsHtNext == *ticket);
+            }, Qt::QueuedConnection)) return;
+            sm->queuedDrain.reset(); // a failed post must not stall the queue
+        }
+        flushHead = false;
         auto varDlResult = std::move(it->second);
         ++sm->dlResultsHtNext;
         sm->dlResults.erase(it); // remove immediately from q
@@ -1595,7 +1625,14 @@ bool Controller::process_VerifyAndAddBlock(PreProcessedBlockPtr ppb)
         const auto nLeft = qMax(sm->endHeight - (sm->dlResultsHtNext-1), 0U);
         const bool saveUndoInfo = !sm->suppressSaveUndo && int(ppb->height) > (sm->ht - int(storage->configuredUndoDepth()));
 
-        storage->addBlock(ppb, saveUndoInfo, nLeft, masterNotifySubsFlag, options->zmqAllowHashTx);
+        // Never wait for a download just to enable read-ahead.
+        PreProcessedBlockPtr next;
+        if (nLeft && canReadAhead()) {
+            if (auto it = sm->dlResults.find(sm->dlResultsHtNext); it != sm->dlResults.end()) {
+                if (auto queued = std::get_if<PreProcessedBlockPtr>(&it->second)) next = *queued;
+            }
+        }
+        storage->addBlock(ppb, saveUndoInfo, nLeft, masterNotifySubsFlag, options->zmqAllowHashTx, next);
 
     } catch (const HeaderVerificationFailure & e) {
         DebugM("addBlock exception: ", e.what());
