@@ -58,6 +58,7 @@
 #include <QVector> // we use this for the Height2Hash cache to save on memcopies since it's implicitly shared.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -1208,6 +1209,48 @@ namespace {
             if (st->err) std::rethrow_exception(st->err);
         }
     };
+
+    // Values are indexed by the original input number. Leave same-block spends
+    // to the existing in-block path. An empty slot uses the normal Get path.
+    using InputReads = std::vector<std::optional<TXOInfo>>;
+
+    InputReads readBlockInputs(rocksdb::DB &db, rocksdb::ColumnFamilyHandle *cf,
+                               const rocksdb::ReadOptions &opts, const PreProcessedBlock &block)
+    {
+        if (block.inputs.size() < 32) return {};
+        InputReads result(block.inputs.size());
+        // Bound transient pins and keep key bytes alive until MultiGet returns.
+        constexpr size_t batchSize = 256;
+        std::array<QByteArray, batchSize> keys;
+        std::array<rocksdb::Slice, batchSize> slices;
+        std::array<rocksdb::PinnableSlice, batchSize> values;
+        std::array<rocksdb::Status, batchSize> statuses;
+        std::array<size_t, batchSize> positions;
+        for (size_t input = 1; input < block.inputs.size();) {
+            size_t n = 0;
+            for (; input < block.inputs.size() && n < batchSize; ++input) {
+                const auto &in = block.inputs[input];
+                if (in.parentTxOutIdx) continue;
+                positions[n] = input;
+                keys[n] = Serialize(TXO{in.prevoutHash, in.prevoutN});
+                slices[n] = ToSlice(keys[n]);
+                ++n;
+            }
+            if (!n) continue;
+            db.MultiGet(opts, cf, n, slices.data(), values.data(), statuses.data());
+            for (size_t j = 0; j < n; ++j) {
+                // Keep error reporting identical for absent or malformed entries:
+                // fall back to utxoGetFromDB when an entry couldn't be decoded.
+                if (statuses[j].ok()) {
+                    bool ok = false;
+                    auto info = Deserialize<TXOInfo>(FromSlice(values[j]), &ok);
+                    if (ok) result[positions[j]] = std::move(info);
+                }
+                values[j].Reset();
+            }
+        }
+        return result;
+    }
 } // namespace
 
 struct Storage::Pvt
@@ -3841,6 +3884,7 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                     }
 
                     // add spends (process inputs)
+                    auto reads = readBlockInputs(*p->db.get(), p->db.utxoset, p->db.defReadOpts, *ppb);
                     unsigned inum = 0;
                     for (auto & in : ppb->inputs) {
                         const TXO txo{.txHash = in.prevoutHash, .outN = in.prevoutN};
@@ -3850,7 +3894,8 @@ void Storage::addBlock(PreProcessedBlockPtr ppb, bool saveUndo, unsigned nReserv
                             // was an input that was spent in this block so it's ok to skip.. we never added it to utxo set
                             if constexpr (debugPrt)
                                 Debug() << "Skipping input " << txo.toString() << ", spent in this block (output # " << *in.parentTxOutIdx << ")";
-                        } else if (std::optional<TXOInfo> opt = utxoGetFromDB(txo)) {
+                        } else if (auto opt = !reads.empty() && reads[inum]
+                                                  ? std::move(reads[inum]) : utxoGetFromDB(txo)) {
                             const TXOInfo & info = *opt;
                             if (info.confirmedHeight.has_value() && *info.confirmedHeight != ppb->height) {
                                 // was a prevout from a previos block.. so the ppb didn't have it in the 'involving hashx' set..
@@ -5784,6 +5829,57 @@ namespace {
 #ifdef ENABLE_TESTS
 #include "Storage/RecordFile.h"
 #include "ankerl/unordered_dense.h"
+#include "tests/Tests.h"
+#include <QTemporaryDir>
+
+TEST_SUITE(blockinputreads)
+
+TEST_CASE(preserve_input_positions) {
+    QTemporaryDir dir;
+    TEST_CHECK(dir.isValid());
+    if (!dir.isValid()) return;
+    rocksdb::Options opts;
+    opts.create_if_missing = true;
+    std::unique_ptr<rocksdb::DB> db;
+    auto status = Compat::DBOpen(opts, dir.path().toStdString(), &db);
+    TEST_CHECK_MESSAGE(status.ok(), status.ToString());
+    if (!status.ok()) return;
+    auto *cf = db->DefaultColumnFamily();
+    PreProcessedBlock block;
+    block.inputs.resize(4);
+    TEST_CHECK(readBlockInputs(*db, cf, {}, block).empty());
+
+    // Put the coinbase and a same-block spend in the DB as well, so a lookup
+    // for either would be visible. Cross one full MultiGet batch.
+    block.inputs.resize(263);
+    rocksdb::WriteBatch batch;
+    for (unsigned i = 0; i < block.inputs.size(); ++i) {
+        auto &in = block.inputs[i];
+        in.prevoutHash = QByteArray(HashLen, 'a');
+        in.prevoutN = i;
+        if (i == 2) in.parentTxOutIdx = 0;
+        if (i == 3) continue; // missing
+        TXOInfo info;
+        info.amount = bitcoin::Amount::satoshi();
+        info.hashX = QByteArray(HashLen, 'b');
+        info.txNum = i;
+        const auto key = Serialize(TXO{in.prevoutHash, in.prevoutN});
+        const auto value = i == 4 ? QByteArray("bad") : Serialize(info);
+        TEST_CHECK(batch.Put(cf, ToSlice(key), ToSlice(value)).ok());
+    }
+    TEST_CHECK(db->Write({}, &batch).ok());
+    const auto reads = readBlockInputs(*db, cf, {}, block);
+    TEST_CHECK_EQUAL(reads.size(), block.inputs.size());
+    for (size_t i = 0; i < reads.size(); ++i) {
+        if (i == 0 || i == 2 || i == 3 || i == 4)
+            TEST_CHECK(!reads[i]);
+        else
+            TEST_CHECK(reads[i] && reads[i]->txNum == i);
+    }
+};
+
+TEST_SUITE_END()
+
 namespace {
 
     template<size_t NB>
