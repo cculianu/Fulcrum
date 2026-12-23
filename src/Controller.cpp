@@ -1181,6 +1181,21 @@ void Controller::process(bool beSilentIfUpToDate)
                     return;
                 }
             } else if (tip > sm->ht) {
+                if (task->info.initialBlockDownload && !storage->hasUndo()) {
+                    // bitcoind is in IBD and came back lower than us, e.g. after an unclean stop that lost blocks it
+                    // had not flushed. We saved no undo info during IBD (see suppressSaveUndo below), so a rewind can
+                    // only fail, and Fatal() here would leave the user believing the db is broken. It is not: wait
+                    // for bitcoind to get past our height again, then carry on as usual. (Issue #343)
+                    static double lastWarnTs = 0.;
+                    if (const double now = Util::getTimeSecs(); now - lastWarnTs >= 60.) {
+                        lastWarnTs = now;
+                        Warning() << "We have height " << tip << ", but bitcoind reports height " << sm->ht
+                                  << " and is in initial block download. Waiting for it to catch up ...";
+                    }
+                    sm->state = State::RetryInIBD;
+                    AGAIN();
+                    return;
+                }
                 Warning() << "We have height " << tip << ", but bitcoind reports height " << sm->ht << "."
                           << " Possible reorg, will rewind back 1 block and try again ...";
                 process_DoUndoAndRetry(); // attempt to undo 1 block and try again.
