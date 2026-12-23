@@ -630,7 +630,7 @@ void SynchMempoolTask::processResults()
     }();
     dspTxsAffected.merge(std::move(res.dspTxsAffected));
     if ((res.oldSize != res.newSize || res.elapsedMsec > 1e3) && Debug::isEnabled()) {
-        Controller::printMempoolStatusToLog(res.newSize, res.newNumAddresses, res.elapsedMsec, true, true);
+        ctl->printMempoolStatusToLog(res.newSize, res.newNumAddresses, res.elapsedMsec, true, true);
     }
     updateLastProgress(1.0);
     emit success();

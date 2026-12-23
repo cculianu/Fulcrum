@@ -31,6 +31,7 @@
 #include <functional> // for std::hash
 #include <iterator> // for std::size
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <tuple>
 #include <shared_mutex>
@@ -65,9 +66,10 @@ public:
 
     QVariantMap statsDebug(const QMap<QString, QString> & params) const;
 
-    /// Helper for log printing mempool status. Called this instance (from a timer), also called from the SynchMempoolTask
-    /// for debug printing when it receives new mempool tx's.
-    static void printMempoolStatusToLog(size_t newSize, size_t numAddresses, double msec, bool useDebugLogger, bool force = false);
+    /// Thread-safe. Helper for log printing mempool status. Called from this instance (from a timer), also called from
+    /// the SynchMempoolTask for debug printing when it receives new mempool tx's. This is not const because it keeps
+    /// track of the last time it was called in order to throttle printing frequency, etc.
+    void printMempoolStatusToLog(size_t newSize, size_t numAddresses, double msec, bool useDebugLogger, bool force = false);
 
     /// Thread-safe, lock-free, returns true for BTC and LTC
     bool isSegWitCoin() const {
@@ -215,8 +217,20 @@ private:
     /// to the BitcoinD.  We look for "/Satoshi..." in the useragen to set BTC, otherwise everything else is BCH.
     std::atomic<BTC::Coin> coinType = BTC::Coin::Unknown;
 
+    /// Used internally to keep track of the last time we issued the "bitcoind is in IBD, waiting for it to catch up..."
+    /// warning, so that we may throttle it to not appear too often.
+    double lastRetryInIBDWarnTs = 0.;
+
+    /// Used internally by printMempoolStatusToLog()
+    struct PrintMempoolStatusToLogState {
+        std::mutex mut;
+        /* All of the below members are guarded by `mut` */
+        size_t oldSize = 0, oldNumAddresses = 0;
+        double lastTS = 0.;
+    } mempoolStatusToLogState;
+
     /// takes locks, prints to Log() every 30 seconds if there were changes
-    void printMempoolStatusToLog() const;
+    void printMempoolStatusToLog();
 
     /// If --dump-sh was specified on CLI, this will execute at startup() time right after storage has been loaded. May throw.
     void dumpScriptHashes(const QString &fileName);

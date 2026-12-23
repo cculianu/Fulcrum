@@ -44,6 +44,7 @@
 #include <optional>
 #include <tuple>
 #include <unordered_set>
+#include <utility>
 
 
 Controller::Controller(const std::shared_ptr<const Options> &o, const SSLCertMonitor *certMon)
@@ -776,28 +777,27 @@ VarDLTaskResult DownloadBlocksTask_SynchRpa::process_block_guts(unsigned bnum, c
 }
 
 /// takes locks, prints to Log() every 30 seconds if there were changes
-void Controller::printMempoolStatusToLog() const
+void Controller::printMempoolStatusToLog()
 {
     if (storage) {
         size_t newSize, numAddresses;
         {
-            auto [mempool, lock] = storage->mempool();
+            auto [mempool, lock] = std::as_const(storage)->mempool();
             newSize = mempool.txs.size();
             numAddresses = mempool.hashXTxs.size();
         } // release mempool lock
         printMempoolStatusToLog(newSize, numAddresses, -1, false);
     }
 }
-// static
+
 void Controller::printMempoolStatusToLog(size_t newSize, size_t numAddresses, double msec, bool isDebug, bool force)
 {
-    static std::atomic_size_t oldSize = 0, oldNumAddresses = 0;
-    static std::atomic<double> lastTS = 0.;
-    static std::mutex mut;
     constexpr double interval = 60.; // print once per minute if changed. (TODO: make this configurable?)
     double now = Util::getTimeSecs();
-    std::lock_guard g(mut);
-    if (force || (newSize > 0 && (oldSize != newSize || oldNumAddresses != numAddresses) && now - lastTS >= interval)) {
+    auto & state = mempoolStatusToLogState;
+    std::lock_guard g(state.mut);
+    if (force || (newSize > 0 && (state.oldSize != newSize || state.oldNumAddresses != numAddresses)
+                  && now - state.lastTS >= interval)) {
         std::unique_ptr<Log> logger(isDebug ? new Debug : new Log);
         Log & log(*logger);
         log << newSize << Util::Pluralize(" mempool tx", newSize) << " involving " << numAddresses
@@ -805,9 +805,9 @@ void Controller::printMempoolStatusToLog(size_t newSize, size_t numAddresses, do
         if (msec > 0.5) // only print this stat if the lock was held for >0.5 msec
             log << " (exclusive lock held for " << QString::number(msec, 'f', 3) << " msec)";
         if (!force) {
-            oldSize = newSize;
-            oldNumAddresses = numAddresses;
-            lastTS = now;
+            state.oldSize = newSize;
+            state.oldNumAddresses = numAddresses;
+            state.lastTS = now;
         }
     }
 }
@@ -1186,9 +1186,8 @@ void Controller::process(bool beSilentIfUpToDate)
                     // had not flushed. We saved no undo info during IBD (see suppressSaveUndo below), so a rewind can
                     // only fail, and Fatal() here would leave the user believing the db is broken. It is not: wait
                     // for bitcoind to get past our height again, then carry on as usual. (Issue #343)
-                    static double lastWarnTs = 0.;
-                    if (const double now = Util::getTimeSecs(); now - lastWarnTs >= 60.) {
-                        lastWarnTs = now;
+                    if (const double now = Util::getTimeSecs(); now - lastRetryInIBDWarnTs >= 60. /* 1 min */) {
+                        lastRetryInIBDWarnTs = now;
                         Warning() << "We have height " << tip << ", but bitcoind reports height " << sm->ht
                                   << " and is in initial block download. Waiting for it to catch up ...";
                     }
