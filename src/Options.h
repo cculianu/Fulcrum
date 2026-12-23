@@ -193,11 +193,14 @@ public:
     QString dumpScriptHashes;  ///< if specified, a file path to which to dump all scripthashes as JSON, corresponds to --dump-sh CLI arg
 
     struct DBOpts {
-        static constexpr int defaultMaxOpenFiles = 1000, maxOpenFilesMin = 20, maxOpenFilesMax = std::numeric_limits<int>::max();
-        /// comes from config db_max_open_files -- default in rocksdb is -1 meaning unlimited.
+        /// 0 = auto: sized in App::startup() from RLIMIT_NOFILE and the DB's .sst file count after raising the open
+        /// file limit (-1 when the full DB fits safely inside the process limit, clamped to the limit minus a reserve
+        /// otherwise, or 1000 when no rlimit is available).
+        static constexpr int defaultMaxOpenFiles = 0, maxOpenFilesMin = 20, maxOpenFilesMax = std::numeric_limits<int>::max();
+        /// comes from config db_max_open_files -- 0 = auto, -1 = unlimited (RocksDB default).
         /// See: https://github.com/facebook/rocksdb/wiki/Memory-usage-in-RocksDB#indexes-and-filter-blocks
         int maxOpenFiles = defaultMaxOpenFiles;
-        static constexpr bool isMaxOpenFilesSettingInBounds(int64_t m) { return m <= 0 || (m >= maxOpenFilesMin && m <= maxOpenFilesMax); }
+        static constexpr bool isMaxOpenFilesSettingInBounds(int64_t m) { return m == -1 || m == 0 || (m >= maxOpenFilesMin && m <= maxOpenFilesMax); }
 
         static constexpr unsigned defaultKeepLogFileNum = 5, minKeepLogFileNum = 5, maxKeepLogFileNum = 20'000;
         /// comes from config db_keep_log_file_num -- default is 5

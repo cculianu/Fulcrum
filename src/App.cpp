@@ -257,8 +257,10 @@ void App::startup()
         Debug() << "High resolution clock: isSteady = true";
     }
     // attempt to raise rlimit for max open files on Unix platforms (on Windows the limit is already absurdly high)
+    long rlimitAfterRaise = -1;
     if (const auto res = Util::raiseMaxOpenFilesToHardLimit(); res.status != res.NotRelevant) {
         if (res.status == res.Ok) {
+            rlimitAfterRaise = res.newLimit;
             Log() << "Max open files: " << res.newLimit
                   << (res.oldLimit != res.newLimit ? QString(" (increased from default: %1)").arg(res.oldLimit) : "");
             constexpr int min = 2000;
@@ -268,6 +270,36 @@ void App::startup()
             }
         } else // error
             Warning() << "Failed to raise max open file limit: " << res.errMsg;
+    }
+    // db_max_open_files = 0 (default, or explicit 0) asks for "auto": use RocksDB's -1 (keep all table files open)
+    // when the post-raise descriptor limit comfortably accommodates the database, and clamp to (limit - reserve)
+    // otherwise so low-ulimit hosts never exhaust descriptors.
+    if (options->db.maxOpenFiles == 0) {
+        int64_t nTables = 0;
+        if (const QDir dbDir(QDir(options->datadir).filePath("fulc2_db")); dbDir.exists())
+            nTables = int64_t(dbDir.entryList({"*.sst"}, QDir::Files).size());
+        const auto limit = int64_t(rlimitAfterRaise);
+        const auto reserve = limit > 0 ? std::min<int64_t>(1024, std::max<int64_t>(64, limit / 8)) : 0;
+        // Require at least 4096 headroom even for a fresh/empty DB so IBD on a low-ulimit host (e.g. 1024) stays bounded.
+        const auto need = std::max<int64_t>(nTables + 256, 4096);
+        if (limit > 0 && need <= limit - reserve) {
+            options->db.maxOpenFiles = -1;
+        } else if (limit > 0) {
+            options->db.maxOpenFiles = int(std::clamp<int64_t>(limit - reserve, options->db.maxOpenFilesMin, 65536));
+            if (nTables > 0 && nTables + 256 > limit - reserve) {
+                Warning() << "Max open files: this database has " << nTables << " table files, more than the process"
+                             " limit of " << limit << " allows to keep open; using " << options->db.maxOpenFiles
+                          << " (random reads will be slower: raise the hard limit on open files to avoid this)";
+            }
+        } else {
+            // no usable rlimit (Windows, or an error): keep the old conservative default
+            options->db.maxOpenFiles = 1000;
+            DebugM("db_max_open_files: no rlimit available, using ", options->db.maxOpenFiles);
+        }
+        Log() << "Max open files for the database: "
+              << (options->db.maxOpenFiles < 0 ? QString("unlimited") : QString::number(options->db.maxOpenFiles))
+              << " (auto: " << nTables << " table files, process limit "
+              << (limit > 0 ? QString::number(limit) : QString("n/a")) << ")";
     }
     try {
         BTC::CheckBitcoinEndiannessAndOtherSanityChecks();
@@ -1297,7 +1329,7 @@ void App::parseArgs()
         bool ok;
         const int64_t mof = conf.int64Value("db_max_open_files", 0, &ok);
         if (!ok || !options->db.isMaxOpenFilesSettingInBounds(mof))
-            throw BadArgs(QString("db_max_open_files: bad value. Specify a value in the range [%1, %2] or -1.")
+            throw BadArgs(QString("db_max_open_files: bad value. Specify 0 for auto, -1 for unlimited, or a value in the range [%1, %2].")
                           .arg(options->db.maxOpenFilesMin).arg(options->db.maxOpenFilesMax));
         options->db.maxOpenFiles = int(mof);
         // log this later in case we are in syslog mode
