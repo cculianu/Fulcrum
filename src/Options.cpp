@@ -135,6 +135,7 @@ QVariantMap Options::toMap() const
     m["peering"] = peerDiscovery;
     m["peering_announce_self"] = peerAnnounceSelf;
     m["peering_enforce_unique_ip"] = peeringEnforceUniqueIPs;
+    m["peering_blacklist_url"] = peeringBlacklistUrl.has_value() ? QVariant(*peeringBlacklistUrl) : QVariant();
     m["hostname"] = hostName.has_value() ? QVariant(*hostName) : QVariant();
     m["public_tcp_port"] = publicTcp.has_value() ? QVariant(*publicTcp) : QVariant();
     m["public_ssl_port"] = publicSsl.has_value() ? QVariant(*publicSsl) : QVariant();
